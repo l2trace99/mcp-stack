@@ -758,7 +758,7 @@ install_comfyui_mcp_bridge() {
 generate_node_wrapper() {
     local name="$1" bin_name="$2"
     local wrapper="${STACK_BIN}/${name}"
-    local bin_path="${NODE_PREFIX}/bin/${bin_name}"
+    local bin_path="${NODE_PREFIX}/node_modules/.bin/${bin_name}"
 
     if [[ "${DRY_RUN}" == "true" ]]; then
         info "[DRY-RUN] Would generate wrapper: ${wrapper}"
