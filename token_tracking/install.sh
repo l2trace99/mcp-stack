@@ -15,8 +15,8 @@ readonly STACK_BIN="${STACK_ROOT}/bin"
 readonly TOKEN_TRACKING_STATE="${STACK_ROOT}/state/token-tracking"
 readonly TOKEN_TRACKING_DB="${TOKEN_TRACKING_STATE}/usage.db"
 readonly CLAUDE_SETTINGS="${HOME}/.claude/settings.json"
-readonly SKILLS_DIR="${HOME}/.claude/skills"
-readonly SKILL_FILE="${SKILLS_DIR}/token-usage.md"
+readonly SKILLS_DIR="${HOME}/.claude/skills/token-usage"
+readonly SKILL_FILE="${SKILLS_DIR}/SKILL.md"
 readonly BINARY="${STACK_BIN}/token-usage"
 
 # ---------------------------------------------------------------------------
@@ -161,6 +161,11 @@ install_skill() {
     mkdir -p "${SKILLS_DIR}"
 
     cat >"${SKILL_FILE}" <<'SKILL'
+---
+name: token-usage
+description: View and manage local Claude token usage tracking
+---
+
 # token-usage
 
 View and manage local Claude token usage tracking.
