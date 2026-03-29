@@ -28,7 +28,9 @@ set -euo pipefail
 # =============================================================================
 
 readonly SCRIPT_NAME="$(basename "${BASH_SOURCE[0]}")"
-readonly SCRIPT_VERSION="3.0.0"
+readonly SCRIPT_VERSION="3.2.0"
+# Directory that contains this script — used to locate comfy_skill source.
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 readonly STACK_ROOT="${HOME}/.local/mcp-stack"
 readonly STACK_BIN="${STACK_ROOT}/bin"
@@ -51,6 +53,22 @@ readonly COMFYUI_OUTPUTS="${COMFYUI_STATE}/outputs"
 readonly COMFYUI_TEMP="${COMFYUI_STATE}/temp"
 readonly COMFYUI_HOST="127.0.0.1"
 readonly COMFYUI_PORT="8188"
+
+# comfy_skill — extended ComfyUI MCP skill (lives in this repo).
+readonly COMFY_SKILL_SRC="${SCRIPT_DIR}"   # contains pyproject.toml + comfy_skill/
+
+# PlantUML — local diagram renderer.
+# plantuml.jar is downloaded to PLANTUML_STATE if 'plantuml' is not in PATH.
+readonly PLANTUML_STATE="${STACK_STATE}/plantuml"
+readonly PLANTUML_JAR="${PLANTUML_STATE}/plantuml.jar"
+readonly PLANTUML_VERSION="1.2026.2"
+readonly PLANTUML_JAR_URL="https://github.com/plantuml/plantuml/releases/download/v${PLANTUML_VERSION}/plantuml-${PLANTUML_VERSION}.jar"
+
+# Output directory for rendered diagrams produced by the skill/generate-diagram.
+readonly DIAGRAMS_OUTPUT="${STACK_STATE}/diagrams"
+
+# Claude Code skills directory — skills are .md files installed here.
+readonly SKILLS_DIR="${HOME}/.claude/skills"
 
 # codebase-memory-mcp (Go binary).
 readonly CODEBASE_MEMORY_SRC="${STACK_SRC}/codebase-memory-mcp"
@@ -86,6 +104,10 @@ WORKSPACE_ROOT=""
 REPOS=()              # populated by --repo flags
 SKIP_COMFYUI=false    # set true if Python 3.12+ unavailable
 PYTHON312_CMD=""      # resolved python3.12+ binary
+PLANTUML_CMD=""       # resolved 'plantuml' binary or wrapper command
+PLANTUML_JAVA_CMD=""  # resolved 'java' binary (needed if running jar directly)
+PLANTUML_AVAILABLE=false
+GRAPHVIZ_AVAILABLE=false
 
 # =============================================================================
 # UTILITIES
@@ -346,7 +368,10 @@ setup_dirs() {
         "${CODEBASE_MEMORY_STATE}" \
         "${MEMORY_STATE_DIR}" \
         "${SQLITE_STATE_DIR}" \
-        "${NODE_PREFIX}"
+        "${NODE_PREFIX}" \
+        "${PLANTUML_STATE}" \
+        "${DIAGRAMS_OUTPUT}" \
+        "${SKILLS_DIR}"
     if [[ "${SKIP_COMFYUI}" == "false" ]]; then
         run mkdir -p \
             "${COMFYUI_STATE}" \
@@ -865,6 +890,702 @@ WRAP
     ok "Generated wrapper: ${wrapper}"
 }
 
+# =============================================================================
+# COMFY_SKILL (extended ComfyUI MCP skill — this repo)
+# =============================================================================
+#
+# comfy_skill is a Python package in the mcp-addons repo that extends the
+# basic comfy-ui-mcp-server with:
+#   - Five workflow families (txt2img, img2img, inpaint, upscale, product_render)
+#   - Natural-language parameter extraction
+#   - Automatic workflow routing
+#   - Local file output with metadata
+#
+# It is installed as an editable package into the existing ComfyUI venv so it
+# shares all ComfyUI/MCP dependencies without adding a new venv.
+
+install_comfy_skill() {
+    sep
+    info "Installing comfy_skill (extended ComfyUI MCP skill)..."
+
+    if [[ "${SKIP_COMFYUI}" == "true" ]]; then
+        warn "Skipping comfy_skill — ComfyUI venv not available."
+        return
+    fi
+
+    if [[ ! -f "${COMFY_SKILL_SRC}/pyproject.toml" ]]; then
+        warn "comfy_skill source not found at ${COMFY_SKILL_SRC}/pyproject.toml"
+        warn "  Ensure mcp-addons repo is present and complete."
+        return
+    fi
+
+    if "${COMFYUI_VENV}/bin/pip" show comfy-skill &>/dev/null; then
+        ok "comfy-skill already installed — reinstalling to pick up changes..."
+    fi
+
+    run "${COMFYUI_VENV}/bin/pip" install --quiet -e "${COMFY_SKILL_SRC}"
+    ok "Installed: comfy-skill (editable, from ${COMFY_SKILL_SRC})"
+}
+
+generate_comfy_skill_wrapper() {
+    # mcp-comfyui-skill: richer MCP server (workflow routing, 5 workflow families).
+    # Starts ComfyUI in the background if not running, then exec's the skill server.
+    local wrapper="${STACK_BIN}/mcp-comfyui-skill"
+
+    [[ "${SKIP_COMFYUI}" == "true" ]] && return
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would generate wrapper: ${wrapper}"
+        return
+    }
+
+    cat >"${wrapper}" <<WRAP
+#!/usr/bin/env bash
+# Auto-generated MCP wrapper: mcp-comfyui-skill
+# Ensures ComfyUI is running at ${COMFYUI_HOST}:${COMFYUI_PORT},
+# then starts the comfy_skill extended MCP server.
+
+COMFYUI_URL="\${COMFYUI_URL:-http://${COMFYUI_HOST}:${COMFYUI_PORT}}"
+COMFYUI_OUTPUT_DIR="\${COMFYUI_OUTPUT_DIR:-${COMFYUI_OUTPUTS}}"
+COMFYUI_LOG="${STACK_LOGS}/comfyui.log"
+COMFYUI_SERVER_BIN="${STACK_BIN}/comfyui-server"
+COMFY_SKILL_BIN="${COMFYUI_VENV}/bin/comfy-skill"
+
+comfyui_ready() {
+    curl -sf "\${COMFYUI_URL}/system_stats" >/dev/null 2>&1
+}
+
+if ! comfyui_ready; then
+    echo "[mcp-comfyui-skill] ComfyUI not running — starting in background..." >&2
+    "\${COMFYUI_SERVER_BIN}" </dev/null >>"\${COMFYUI_LOG}" 2>&1 &
+    COMFYUI_BG_PID=\$!
+    TIMEOUT=60
+    ELAPSED=0
+    while ! comfyui_ready; do
+        sleep 1; ELAPSED=\$((ELAPSED+1))
+        if [[ \${ELAPSED} -ge \${TIMEOUT} ]]; then
+            echo "[mcp-comfyui-skill] ERROR: ComfyUI did not start within \${TIMEOUT}s." >&2
+            echo "[mcp-comfyui-skill] Log: \${COMFYUI_LOG}" >&2
+            exit 1
+        fi
+    done
+    echo "[mcp-comfyui-skill] ComfyUI ready." >&2
+fi
+
+exec env \
+    COMFYUI_URL="\${COMFYUI_URL}" \
+    COMFYUI_OUTPUT_DIR="\${COMFYUI_OUTPUT_DIR}" \
+    "\${COMFY_SKILL_BIN}" "\$@"
+WRAP
+    chmod +x "${wrapper}"
+    ok "Generated wrapper: ${wrapper}"
+}
+
+# =============================================================================
+# PLANTUML + GRAPHVIZ — Local diagram rendering
+# =============================================================================
+#
+# PlantUML renders .puml source files to PNG/SVG locally.
+# Graphviz (dot) is required for class/component/deployment diagrams;
+# sequence/activity/state diagrams work without it.
+#
+# Install priority:
+#   1. plantuml/dot already in PATH → use them (no-op)
+#   2. brew install plantuml graphviz (no sudo on /opt/homebrew)
+#   3. Fallback: download plantuml.jar; warn about missing graphviz
+#
+# Java is required to run plantuml.jar.  We detect the system JVM; JDK 11+
+# is required by PlantUML 1.2023+.
+
+find_java() {
+    # Populate PLANTUML_JAVA_CMD with a usable java >= 11.
+    local candidates=(
+        "java"
+        "/Library/Java/JavaVirtualMachines/jdk-18.0.2.jdk/Contents/Home/bin/java"
+        "/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home/bin/java"
+        "/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home/bin/java"
+        "/opt/homebrew/opt/openjdk/bin/java"
+        "/opt/homebrew/opt/openjdk@17/bin/java"
+        "/opt/homebrew/opt/openjdk@11/bin/java"
+        "/usr/libexec/java_home"
+    )
+
+    local cmd
+    for cmd in "${candidates[@]}"; do
+        command -v "${cmd}" &>/dev/null || [[ -x "${cmd}" ]] || continue
+        local ver
+        ver=$("${cmd}" -version 2>&1 | head -1 | grep -oE '[0-9]+' | head -1)
+        if [[ -n "${ver}" && "${ver}" -ge 11 ]]; then
+            PLANTUML_JAVA_CMD="${cmd}"
+            return 0
+        fi
+    done
+
+    # macOS java_home helper
+    if command -v /usr/libexec/java_home &>/dev/null; then
+        local home
+        home="$(/usr/libexec/java_home 2>/dev/null || true)"
+        if [[ -n "${home}" && -x "${home}/bin/java" ]]; then
+            PLANTUML_JAVA_CMD="${home}/bin/java"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+install_graphviz() {
+    if command -v dot &>/dev/null; then
+        GRAPHVIZ_AVAILABLE=true
+        ok "Graphviz (dot) already available: $(command -v dot)"
+        return
+    fi
+
+    if command -v brew &>/dev/null; then
+        info "Installing Graphviz via Homebrew..."
+        if run brew install --quiet graphviz 2>/dev/null; then
+            GRAPHVIZ_AVAILABLE=true
+            ok "Graphviz installed via Homebrew."
+            return
+        fi
+        warn "Homebrew graphviz install failed."
+    fi
+
+    warn "Graphviz (dot) not found — class/component/deployment diagrams may not render."
+    warn "  Install: brew install graphviz"
+    GRAPHVIZ_AVAILABLE=false
+}
+
+install_plantuml() {
+    sep
+    info "Installing PlantUML (local diagram renderer)..."
+
+    # 1. Already a plantuml binary in PATH?
+    if command -v plantuml &>/dev/null; then
+        PLANTUML_CMD="$(command -v plantuml)"
+        PLANTUML_AVAILABLE=true
+        ok "PlantUML already installed: ${PLANTUML_CMD}"
+        return
+    fi
+
+    # 2. Our jar wrapper already in STACK_BIN?
+    if [[ -f "${STACK_BIN}/plantuml-render" && -f "${PLANTUML_JAR}" ]]; then
+        ok "PlantUML jar already present: ${PLANTUML_JAR}"
+        PLANTUML_AVAILABLE=true
+        return
+    fi
+
+    # 3. Try Homebrew (handles java/graphviz deps cleanly, no sudo needed).
+    if command -v brew &>/dev/null; then
+        info "Attempting: brew install plantuml graphviz..."
+        if run brew install --quiet plantuml graphviz 2>/dev/null; then
+            if command -v plantuml &>/dev/null; then
+                PLANTUML_CMD="$(command -v plantuml)"
+                PLANTUML_AVAILABLE=true
+                GRAPHVIZ_AVAILABLE=true
+                ok "PlantUML installed via Homebrew: ${PLANTUML_CMD}"
+                return
+            fi
+        fi
+        warn "Homebrew install failed — falling back to jar download."
+    fi
+
+    # 4. Fallback: download plantuml.jar with curl.
+    if [[ ! -f "${PLANTUML_JAR}" ]]; then
+        if ! find_java; then
+            warn "No suitable Java (>= 11) found — cannot use PlantUML jar."
+            warn "  Install: brew install openjdk  OR  download from https://adoptium.net"
+            warn "  Then re-run this script."
+            PLANTUML_AVAILABLE=false
+            return
+        fi
+
+        info "Downloading plantuml-${PLANTUML_VERSION}.jar..."
+        if run curl -fsSL --progress-bar \
+                -o "${PLANTUML_JAR}" \
+                "${PLANTUML_JAR_URL}"; then
+            ok "Downloaded: ${PLANTUML_JAR}"
+        else
+            warn "Failed to download plantuml.jar from ${PLANTUML_JAR_URL}"
+            warn "  Check your connection or install manually."
+            PLANTUML_AVAILABLE=false
+            return
+        fi
+    else
+        ok "PlantUML jar already present: ${PLANTUML_JAR}"
+    fi
+
+    find_java || {
+        warn "Java not found — plantuml.jar cannot be used."
+        PLANTUML_AVAILABLE=false
+        return
+    }
+
+    PLANTUML_AVAILABLE=true
+    ok "PlantUML (jar mode) ready.  Java: ${PLANTUML_JAVA_CMD}"
+}
+
+generate_plantuml_render_wrapper() {
+    # plantuml-render: unified wrapper that works whether PlantUML was installed
+    # via brew (binary) or downloaded as a jar.
+    local wrapper="${STACK_BIN}/plantuml-render"
+
+    [[ "${PLANTUML_AVAILABLE}" == "false" ]] && {
+        warn "Skipping plantuml-render wrapper — PlantUML not available."
+        return
+    }
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would generate: ${wrapper}"
+        return
+    }
+
+    # Determine effective command to embed in the wrapper.
+    local effective_cmd
+    if [[ -n "${PLANTUML_CMD}" ]]; then
+        # Installed binary (brew).
+        effective_cmd="${PLANTUML_CMD}"
+        cat >"${wrapper}" <<WRAP
+#!/usr/bin/env bash
+# plantuml-render — render a .puml file to PNG or SVG using local PlantUML.
+# Usage: plantuml-render [-tsvg] <file.puml> [<file2.puml> ...]
+#        plantuml-render -tpng diagram.puml
+#        cat diagram.puml | plantuml-render -pipe -tpng > diagram.png
+PLANTUML_BIN="${effective_cmd}"
+exec "\${PLANTUML_BIN}" "\$@"
+WRAP
+    else
+        # Jar mode.
+        cat >"${wrapper}" <<WRAP
+#!/usr/bin/env bash
+# plantuml-render — render a .puml file to PNG or SVG using local PlantUML jar.
+# Usage: plantuml-render [-tsvg] <file.puml> [<file2.puml> ...]
+#        plantuml-render -tpng diagram.puml
+#        cat diagram.puml | plantuml-render -pipe -tpng > diagram.png
+JAVA_CMD="${PLANTUML_JAVA_CMD}"
+PLANTUML_JAR="${PLANTUML_JAR}"
+exec "\${JAVA_CMD}" -jar "\${PLANTUML_JAR}" "\$@"
+WRAP
+    fi
+
+    chmod +x "${wrapper}"
+    ok "Generated wrapper: ${wrapper}"
+}
+
+generate_diagram_command() {
+    # generate-diagram: renders a .puml file and saves output to DIAGRAMS_OUTPUT.
+    # Usage:
+    #   generate-diagram <file.puml>              → renders to DIAGRAMS_OUTPUT as PNG
+    #   generate-diagram -svg <file.puml>         → renders as SVG
+    #   generate-diagram --text "@startuml\n..."  → renders inline PlantUML text
+    local cmd="${STACK_BIN}/generate-diagram"
+
+    [[ "${PLANTUML_AVAILABLE}" == "false" ]] && {
+        warn "Skipping generate-diagram — PlantUML not available."
+        return
+    }
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would generate: ${cmd}"
+        return
+    }
+
+    cat >"${cmd}" <<WRAP
+#!/usr/bin/env bash
+# generate-diagram — render PlantUML source to PNG/SVG in the diagrams output dir.
+#
+# Usage:
+#   generate-diagram <file.puml>          Render file.puml → PNG in DIAGRAMS_OUTPUT
+#   generate-diagram -svg <file.puml>     Render as SVG instead
+#   generate-diagram --text <puml_text>   Render inline PlantUML text → PNG
+#   generate-diagram --help
+#
+# Output directory: ${DIAGRAMS_OUTPUT}
+# PlantUML renderer: ${STACK_BIN}/plantuml-render
+
+set -euo pipefail
+
+RENDER="${STACK_BIN}/plantuml-render"
+OUT_DIR="${DIAGRAMS_OUTPUT}"
+FORMAT="-tpng"
+INPUT_FILE=""
+INLINE_TEXT=""
+
+usage() {
+    sed -n '2,10p' "\$0"
+    exit 0
+}
+
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        --help|-h) usage ;;
+        -svg|--svg) FORMAT="-tsvg"; shift ;;
+        --text) INLINE_TEXT="\${2:-}"; shift 2 ;;
+        -*) echo "Unknown flag: \$1" >&2; exit 1 ;;
+        *) INPUT_FILE="\$1"; shift ;;
+    esac
+done
+
+mkdir -p "\${OUT_DIR}"
+
+if [[ -n "\${INLINE_TEXT}" ]]; then
+    TMP="\$(mktemp "\${OUT_DIR}/diagram_XXXXXX.puml")"
+    printf '%s\n' "\${INLINE_TEXT}" >"\${TMP}"
+    INPUT_FILE="\${TMP}"
+fi
+
+if [[ -z "\${INPUT_FILE}" ]]; then
+    echo "[generate-diagram] ERROR: no input file or --text provided." >&2
+    exit 1
+fi
+
+if [[ ! -f "\${INPUT_FILE}" ]]; then
+    echo "[generate-diagram] ERROR: file not found: \${INPUT_FILE}" >&2
+    exit 1
+fi
+
+# Copy to output dir so rendered output lands there.
+BASE="\$(basename "\${INPUT_FILE}" .puml)"
+DEST_PUML="\${OUT_DIR}/\${BASE}.puml"
+
+if [[ "\$(realpath "\${INPUT_FILE}")" != "\$(realpath "\${DEST_PUML}" 2>/dev/null || echo '')" ]]; then
+    cp "\${INPUT_FILE}" "\${DEST_PUML}"
+fi
+
+echo "[generate-diagram] Rendering \${DEST_PUML} (\${FORMAT}) → \${OUT_DIR}/" >&2
+"\${RENDER}" "\${FORMAT}" -o "\${OUT_DIR}" "\${DEST_PUML}"
+
+EXT="\${FORMAT/-t/}"
+RENDERED="\${OUT_DIR}/\${BASE}.\${EXT}"
+if [[ -f "\${RENDERED}" ]]; then
+    echo "[generate-diagram] Output: \${RENDERED}"
+else
+    echo "[generate-diagram] WARNING: expected output not found: \${RENDERED}" >&2
+fi
+WRAP
+
+    chmod +x "${cmd}"
+    ok "Generated command: ${cmd}"
+}
+
+install_diagram_skill() {
+    sep
+    info "Installing diagram-generator skill to ${SKILLS_DIR}/ ..."
+
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would write: ${SKILLS_DIR}/diagram-generator.md"
+        return
+    }
+
+    run mkdir -p "${SKILLS_DIR}"
+
+    cat >"${SKILLS_DIR}/diagram-generator.md" <<'SKILL'
+# diagram-generator
+
+Generate PlantUML diagrams from natural language requests, save the source file
+locally, and render it to PNG or SVG using local PlantUML.
+
+## When to use this skill
+
+Invoke `/diagram-generator` when asked to:
+- Create a UML diagram (class, sequence, component, activity, state, deployment)
+- Visualise an architecture, workflow, data flow, or system interaction
+- Document relationships between modules, services, or processes
+- Produce a diagram from code or a written description
+
+## Step-by-step behaviour
+
+1. **Classify the request** — determine the most appropriate diagram type from
+   the table below.  When in doubt, prefer sequence for flows, class for
+   structure, component for architecture.
+
+2. **Generate valid PlantUML** — write clean, renderable PlantUML text.
+   Follow the quality guidelines below.
+
+3. **Save the .puml source** — write the PlantUML text to a local file:
+   - Suggested path: `~/.local/mcp-stack/state/diagrams/<name>.puml`
+   - Use a descriptive `<name>` derived from the subject (snake_case)
+
+4. **Render locally** — call the local renderer:
+   ```
+   generate-diagram <name>.puml
+   generate-diagram -svg <name>.puml   # for SVG output
+   ```
+   The renderer is at `~/.local/mcp-stack/bin/generate-diagram`.
+   It saves rendered output to `~/.local/mcp-stack/state/diagrams/`.
+
+5. **Report back** — tell the user:
+   - Path to the `.puml` source
+   - Path to the rendered image (`.png` or `.svg`)
+   - Diagram type used
+
+## Diagram type selection
+
+| Request keywords                               | Diagram type   |
+|------------------------------------------------|----------------|
+| flow, workflow, interaction, request/response  | sequence       |
+| class, object, inheritance, attributes, method | class          |
+| component, module, service, architecture, MCP  | component      |
+| step, process, activity, decision, branch      | activity       |
+| state, transition, FSM, lifecycle              | state          |
+| deploy, infrastructure, node, server, network  | deployment     |
+| package, namespace, subsystem                  | package        |
+
+If multiple types fit, pick the one that will be most readable for the scope.
+
+## PlantUML syntax reference
+
+### Sequence diagram
+```plantuml
+@startuml sequence_example
+title MCP Tool Request Flow
+
+actor User
+participant "Claude Code" as CC
+participant "MCP Server" as MCP
+participant "Local Tool" as Tool
+
+User -> CC: natural language request
+CC -> MCP: list_tools()
+MCP --> CC: [tool list]
+CC -> MCP: call_tool(name, args)
+MCP -> Tool: execute
+Tool --> MCP: result
+MCP --> CC: ToolResult
+CC --> User: response
+@enduml
+```
+
+### Class diagram
+```plantuml
+@startuml class_example
+title ComfySkill Package Structure
+
+class ComfySkillConfig {
+  + comfyui_url: str
+  + default_checkpoint: str
+  + default_steps: int
+  + output_path(filename): str
+}
+
+class Executor {
+  + run_generation(config, workflow, params): dict
+  - upload_image(config, path): str
+  - queue_prompt(config, wf, id): str
+  - wait_for_completion(config, id, cid): void
+}
+
+class Router {
+  + select_workflow(params): str
+}
+
+class Parser {
+  + parse_request(text, explicit): dict
+}
+
+ComfySkillConfig --> Executor
+Router --> Executor
+Parser --> Executor
+@enduml
+```
+
+### Component diagram
+```plantuml
+@startuml component_example
+title Local MCP Stack Architecture
+
+package "Claude Code" {
+  [Claude Agent]
+  [MCP Client]
+}
+
+package "MCP Stack (~/.local/mcp-stack)" {
+  [mcp-memory]
+  [mcp-sqlite]
+  [mcp-sequential-thinking]
+  [mcp-filesystem]
+  [mcp-comfyui-skill]
+  [plantuml-render]
+}
+
+database "State" {
+  [memory.json]
+  [global.db]
+  [diagrams/]
+  [comfyui/outputs/]
+}
+
+[Claude Agent] --> [MCP Client]
+[MCP Client] --> [mcp-memory]
+[MCP Client] --> [mcp-sqlite]
+[MCP Client] --> [mcp-comfyui-skill]
+[MCP Client] --> [plantuml-render]
+[mcp-memory] --> [memory.json]
+[mcp-sqlite] --> [global.db]
+[plantuml-render] --> [diagrams/]
+[mcp-comfyui-skill] --> [comfyui/outputs/]
+@enduml
+```
+
+### Activity diagram
+```plantuml
+@startuml activity_example
+title install-mcp-stack.sh Flow
+
+start
+:check_deps;
+if (all deps present?) then (yes)
+  :setup_dirs;
+  :install_node_mcps;
+  :install_sqlite_mcp;
+  :install_codebase_memory;
+  if (Python 3.12+ found?) then (yes)
+    :install_comfyui;
+    :install_comfy_skill;
+  else (no)
+    :warn — skip ComfyUI;
+  endif
+  :install_plantuml;
+  :generate_all_wrappers;
+  :configure_claude_code;
+  :configure_windsurf;
+  :smoke_test_plantuml;
+  :print_summary;
+else (no)
+  :die — missing deps;
+endif
+stop
+@enduml
+```
+
+### State diagram
+```plantuml
+@startuml state_example
+title ComfyUI Prompt Lifecycle
+
+[*] --> Queued : POST /prompt
+Queued --> Executing : worker picks up
+Executing --> Executing : processing nodes
+Executing --> Complete : node=null signal
+Executing --> Failed : execution_error
+Complete --> [*] : fetch output via GET /history
+Failed --> [*] : log error
+@enduml
+```
+
+### Deployment diagram
+```plantuml
+@startuml deployment_example
+title Local AI Stack Deployment
+
+node "macOS Workstation" {
+  node "Claude Code Process" {
+    component "Claude Agent"
+    component "MCP Client"
+  }
+
+  node "MCP Servers (stdio)" {
+    component "mcp-memory"
+    component "mcp-comfyui-skill"
+    component "plantuml-render"
+  }
+
+  node "ComfyUI Process (port 8188)" {
+    component "ComfyUI API"
+    component "Stable Diffusion"
+    database "Models"
+  }
+
+  node "File System" {
+    database "~/.local/mcp-stack/state"
+  }
+}
+
+[MCP Client] --> [mcp-memory] : stdio
+[MCP Client] --> [mcp-comfyui-skill] : stdio
+[mcp-comfyui-skill] --> [ComfyUI API] : HTTP :8188
+[plantuml-render] --> [~/.local/mcp-stack/state] : write diagrams/
+@enduml
+```
+
+## Quality guidelines
+
+- Keep diagrams focused: one concern per diagram, max ~20 nodes
+- Use `title` to label every diagram
+- Use `note` for clarifying remarks on complex nodes
+- Prefer short, descriptive names (no spaces — use underscores or CamelCase)
+- Align arrows so the main flow reads top-to-bottom or left-to-right
+- For sequence diagrams, group related messages with `group` or `box`
+- For large class diagrams, show only the most important relationships
+- Avoid nesting more than 3 levels deep in component/deployment diagrams
+- Test that the diagram compiles before reporting success
+
+## Error handling
+
+- If `generate-diagram` is not available, write the .puml file and ask the
+  user to render it with: `plantuml-render diagram.puml`
+- If graphviz is missing, sequence/activity/state diagrams still render;
+  class/component/deployment may fail — tell the user to run:
+  `brew install graphviz`
+- If java is missing, PlantUML jar cannot run; tell the user:
+  `brew install openjdk` or install via https://adoptium.net
+
+## Output locations
+
+- PlantUML source: `~/.local/mcp-stack/state/diagrams/<name>.puml`
+- Rendered PNG:    `~/.local/mcp-stack/state/diagrams/<name>.png`
+- Rendered SVG:    `~/.local/mcp-stack/state/diagrams/<name>.svg`
+
+Use absolute paths when reporting output locations.
+SKILL
+
+    ok "Installed skill: ${SKILLS_DIR}/diagram-generator.md"
+    info "Invoke with: /diagram-generator"
+}
+
+smoke_test_plantuml() {
+    sep
+    info "Smoke-testing PlantUML renderer..."
+
+    [[ "${PLANTUML_AVAILABLE}" == "false" ]] && {
+        warn "Skipping smoke test — PlantUML not available."
+        return
+    }
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would smoke-test PlantUML."
+        return
+    }
+    [[ ! -x "${STACK_BIN}/plantuml-render" ]] && {
+        warn "plantuml-render not found — skipping smoke test."
+        return
+    }
+
+    local test_puml="${DIAGRAMS_OUTPUT}/smoke_test.puml"
+    local test_png="${DIAGRAMS_OUTPUT}/smoke_test.png"
+
+    cat >"${test_puml}" <<'PUML'
+@startuml
+title MCP Stack — Smoke Test
+actor User
+participant "Claude Code" as CC
+participant "MCP Server" as MCP
+User -> CC: /diagram-generator
+CC -> MCP: call generate-diagram
+MCP --> CC: diagram rendered
+CC --> User: .puml + .png paths
+@enduml
+PUML
+
+    if "${STACK_BIN}/plantuml-render" -tpng -o "${DIAGRAMS_OUTPUT}" "${test_puml}" \
+            >/dev/null 2>&1; then
+        if [[ -f "${test_png}" ]]; then
+            ok "PlantUML smoke test passed: ${test_png}"
+        else
+            warn "PlantUML ran but output file not found at: ${test_png}"
+        fi
+    else
+        warn "PlantUML smoke test failed — check ${DIAGRAMS_OUTPUT}/smoke_test.puml"
+        warn "  Manual test: plantuml-render -tpng ${test_puml}"
+    fi
+}
+
 generate_all_wrappers() {
     sep
     info "Generating wrapper scripts in ${STACK_BIN} ..."
@@ -874,6 +1595,9 @@ generate_all_wrappers() {
     generate_sqlite_wrapper
     generate_comfyui_server_wrapper
     generate_comfyui_mcp_wrapper
+    generate_comfy_skill_wrapper
+    generate_plantuml_render_wrapper
+    generate_diagram_command
 }
 
 # =============================================================================
@@ -1685,6 +2409,15 @@ configure_claude_code() {
             "{\"COMFYUI_URL\":\"http://${COMFYUI_HOST}:${COMFYUI_PORT}\"}")
         register_via_claude_cli "mcp-comfyui" "${STACK_BIN}/mcp-comfyui" \
             || merge_mcp_entry "${CLAUDE_CONFIG}" "mcp-comfyui" "${entry}"
+
+        # comfy_skill: extended skill with workflow routing and 5 workflow families.
+        if [[ -f "${STACK_BIN}/mcp-comfyui-skill" ]]; then
+            entry=$(make_mcp_entry_with_env \
+                "${STACK_BIN}/mcp-comfyui-skill" \
+                "{\"COMFYUI_URL\":\"http://${COMFYUI_HOST}:${COMFYUI_PORT}\",\"COMFYUI_OUTPUT_DIR\":\"${COMFYUI_OUTPUTS}\"}")
+            register_via_claude_cli "mcp-comfyui-skill" "${STACK_BIN}/mcp-comfyui-skill" \
+                || merge_mcp_entry "${CLAUDE_CONFIG}" "mcp-comfyui-skill" "${entry}"
+        fi
     fi
 
     ok "Claude Code MCP configuration complete."
@@ -1721,6 +2454,13 @@ configure_windsurf() {
             "${STACK_BIN}/mcp-comfyui" \
             "{\"COMFYUI_URL\":\"http://${COMFYUI_HOST}:${COMFYUI_PORT}\"}")
         merge_mcp_entry "${WINDSURF_MCP_CONFIG}" "mcp-comfyui" "${entry}"
+
+        if [[ -f "${STACK_BIN}/mcp-comfyui-skill" ]]; then
+            entry=$(make_mcp_entry_with_env \
+                "${STACK_BIN}/mcp-comfyui-skill" \
+                "{\"COMFYUI_URL\":\"http://${COMFYUI_HOST}:${COMFYUI_PORT}\",\"COMFYUI_OUTPUT_DIR\":\"${COMFYUI_OUTPUTS}\"}")
+            merge_mcp_entry "${WINDSURF_MCP_CONFIG}" "mcp-comfyui-skill" "${entry}"
+        fi
     fi
 
     ok "Windsurf MCP configuration complete."
@@ -1795,16 +2535,21 @@ print_summary() {
     printf '                              (project: state/sqlite/<context>.db)\n'
 
     if [[ "${SKIP_COMFYUI}" == "false" ]]; then
-        printf '    ✓ mcp-comfyui  (ComfyUI at %s:%s)\n' \
+        printf '    ✓ mcp-comfyui       (ComfyUI basic bridge at %s:%s)\n' \
             "${COMFYUI_HOST}" "${COMFYUI_PORT}"
+        printf '    ✓ mcp-comfyui-skill (extended: 5 workflows, routing, param extraction)\n'
         printf '\n'
         printf '  ComfyUI:\n'
         printf '    Source:   %s\n' "${COMFYUI_SRC}"
         printf '    Models:   %s\n' "${COMFYUI_MODELS}"
         printf '    Outputs:  %s\n' "${COMFYUI_OUTPUTS}"
         printf '    Start:    %s/comfyui-server\n' "${STACK_BIN}"
+        printf '\n'
+        printf '  comfy_skill workflows: txt2img img2img inpaint upscale product_render\n'
+        printf '  comfy_skill source:    %s/comfy_skill/\n' "${SCRIPT_DIR}"
     else
-        printf '    ✗ mcp-comfyui  (skipped — Python 3.12+ required)\n'
+        printf '    ✗ mcp-comfyui       (skipped — Python 3.12+ required)\n'
+        printf '    ✗ mcp-comfyui-skill (skipped — Python 3.12+ required)\n'
         printf '      To add: brew install python@3.12 && %s\n' "${SCRIPT_NAME}"
     fi
 
@@ -1827,6 +2572,33 @@ print_summary() {
         printf '    %s --workspace-root ~/workspace/go/src\n' "${SCRIPT_NAME}"
     fi
 
+    printf '\n'
+    printf '  PlantUML (local diagram rendering):\n'
+    if [[ "${PLANTUML_AVAILABLE}" == "true" ]]; then
+        if [[ -n "${PLANTUML_CMD}" ]]; then
+            printf '    ✓ plantuml binary:    %s\n' "${PLANTUML_CMD}"
+        else
+            printf '    ✓ plantuml.jar:       %s\n' "${PLANTUML_JAR}"
+            printf '      java:               %s\n' "${PLANTUML_JAVA_CMD}"
+        fi
+        if [[ "${GRAPHVIZ_AVAILABLE}" == "true" ]]; then
+            printf '    ✓ graphviz (dot):     %s\n' "$(command -v dot 2>/dev/null || echo 'detected')"
+        else
+            printf '    ✗ graphviz (dot):     not found (class/component diagrams limited)\n'
+            printf '      Install: brew install graphviz\n'
+        fi
+        printf '    ✓ renderer:           %s/plantuml-render\n' "${STACK_BIN}"
+        printf '    ✓ generate-diagram:   %s/generate-diagram\n' "${STACK_BIN}"
+        printf '    ✓ diagram outputs:    %s\n' "${DIAGRAMS_OUTPUT}"
+        local smoke_png="${DIAGRAMS_OUTPUT}/smoke_test.png"
+        [[ -f "${smoke_png}" ]] && printf '    ✓ smoke test:         %s\n' "${smoke_png}"
+        printf '    ✓ skill:              %s/diagram-generator.md\n' "${SKILLS_DIR}"
+        printf '      Invoke with:        /diagram-generator\n'
+    else
+        printf '    ✗ PlantUML not available.\n'
+        printf '      Install: brew install plantuml graphviz\n'
+        printf '      Then re-run: %s\n' "${SCRIPT_NAME}"
+    fi
     printf '\n'
     printf '  ► Restart Claude Code and Windsurf to load the new MCP servers.\n'
     printf '══════════════════════════════════════════════════════════\n\n'
@@ -1864,6 +2636,9 @@ main() {
     install_codebase_memory
     install_comfyui
     install_comfyui_mcp_bridge
+    install_comfy_skill
+    install_graphviz
+    install_plantuml
 
     generate_all_wrappers
     generate_update_codebase_helper
@@ -1872,6 +2647,8 @@ main() {
 
     configure_claude_code
     configure_windsurf
+    install_diagram_skill
+    smoke_test_plantuml
 
     # Collect repos: explicit --repo flags + workspace root discovery.
     local all_repos=()

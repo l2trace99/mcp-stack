@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfy-skill"
+version = "1.0.0"
+description = "Extended ComfyUI MCP skill — workflow routing, parameter extraction, five workflow families"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp",
+    "aiohttp",
+    "websockets",
+]
+
+[project.scripts]
+comfy-skill = "comfy_skill.server:main"
+
+[tool.setuptools.packages.find]
+include = ["comfy_skill*"]
