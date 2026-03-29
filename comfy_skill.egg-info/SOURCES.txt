@@ -1,3 +1,4 @@
+README.md
 pyproject.toml
 comfy_skill/__init__.py
 comfy_skill/_maps.py

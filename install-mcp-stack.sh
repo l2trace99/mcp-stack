@@ -927,6 +927,105 @@ install_comfy_skill() {
     ok "Installed: comfy-skill (editable, from ${COMFY_SKILL_SRC})"
 }
 
+# =============================================================================
+# CHECKPOINT DOWNLOAD MENU
+# =============================================================================
+#
+# Presents an interactive numbered menu of popular model checkpoints.
+# Skipped if: ComfyUI not installed, a checkpoint already exists, or
+# stdin is not a terminal (non-interactive / CI environments).
+
+select_and_download_checkpoint() {
+    [[ "${SKIP_COMFYUI}" == "true" ]] && return
+
+    # Skip if a checkpoint already exists.
+    local existing
+    existing=$(find "${COMFYUI_MODELS}/checkpoints" -maxdepth 1 \
+        \( -name "*.safetensors" -o -name "*.ckpt" \) 2>/dev/null | head -1)
+    if [[ -n "${existing}" ]]; then
+        ok "Checkpoint already present — skipping model download menu."
+        ok "  Found: $(basename "${existing}")"
+        return
+    fi
+
+    # Skip in non-interactive environments.
+    if [[ ! -t 0 ]] && [[ "${DRY_RUN}" == "false" ]]; then
+        warn "Non-interactive shell — skipping checkpoint download menu."
+        warn "  Download a checkpoint manually to: ${COMFYUI_MODELS}/checkpoints/"
+        return
+    fi
+
+    sep
+    info "No model checkpoints found. Select one to download (or skip):"
+    printf '\n' >&2
+
+    # Menu entries: "display_name|filename|url|approx_size|note"
+    local -a entries=(
+        "SD v1.5 (CPU-viable, 4.3 GB)|v1-5-pruned-emaonly.safetensors|https://huggingface.co/Comfy-Org/stable-diffusion-v1-5/resolve/main/official_sd_v1-5.safetensors|4.3 GB|Best for CPU; widest LoRA/extension support"
+        "SDXL Turbo fp16 (fast few-step, 6.7 GB)|sd_xl_turbo_1.0_fp16.safetensors|https://huggingface.co/stabilityai/sdxl-turbo/resolve/main/sd_xl_turbo_1.0_fp16.safetensors|6.7 GB|1-4 step generation; Apple Silicon recommended"
+        "SDXL Base 1.0 (high quality, 6.9 GB)|sd_xl_base_1.0.safetensors|https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors|6.9 GB|Best quality; GPU/Apple Silicon recommended"
+        "None — I will download a model manually|||"
+    )
+
+    local i=1
+    for entry in "${entries[@]}"; do
+        local name size note
+        name="$(echo "${entry}" | cut -d'|' -f1)"
+        note="$(echo "${entry}" | cut -d'|' -f5)"
+        if [[ -n "${note}" ]]; then
+            printf '  %d) %s\n     %s\n\n' "${i}" "${name}" "${note}" >&2
+        else
+            printf '  %d) %s\n\n' "${i}" "${name}" >&2
+        fi
+        i=$((i+1))
+    done
+
+    local choice
+    while true; do
+        printf 'Enter choice [1-%d]: ' "${#entries[@]}" >&2
+        if [[ "${DRY_RUN}" == "true" ]]; then
+            printf '1 (dry-run — selecting option 1 for demonstration)\n' >&2
+            choice=1
+            break
+        fi
+        read -r choice </dev/tty
+        if [[ "${choice}" =~ ^[0-9]+$ ]] \
+            && [[ "${choice}" -ge 1 ]] \
+            && [[ "${choice}" -le "${#entries[@]}" ]]; then
+            break
+        fi
+        warn "Invalid choice. Enter a number between 1 and ${#entries[@]}."
+    done
+
+    local selected="${entries[$((choice-1))]}"
+    local filename url
+    filename="$(echo "${selected}" | cut -d'|' -f2)"
+    url="$(echo "${selected}" | cut -d'|' -f3)"
+
+    if [[ -z "${url}" ]]; then
+        info "Skipping model download."
+        info "  Add a checkpoint later to: ${COMFYUI_MODELS}/checkpoints/"
+        return
+    fi
+
+    local dest="${COMFYUI_MODELS}/checkpoints/${filename}"
+    info "Downloading: ${filename}"
+    info "  Source: ${url}"
+    info "  Destination: ${dest}"
+    info "  This may take several minutes depending on your connection speed."
+
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        info "[DRY-RUN] Would run: curl -L --progress-bar -o '${dest}' '${url}'"
+        return
+    fi
+
+    curl -L --progress-bar -o "${dest}.tmp" "${url}" \
+        && mv "${dest}.tmp" "${dest}" \
+        || { rm -f "${dest}.tmp"; die "Download failed: ${url}"; }
+
+    ok "Downloaded: ${dest}"
+}
+
 generate_comfy_skill_wrapper() {
     # mcp-comfyui-skill: richer MCP server (workflow routing, 5 workflow families).
     # Starts ComfyUI in the background if not running, then exec's the skill server.
@@ -1267,16 +1366,18 @@ WRAP
 
 install_diagram_skill() {
     sep
-    info "Installing diagram-generator skill to ${SKILLS_DIR}/ ..."
+    info "Installing diagram-generator skill to ${SKILLS_DIR}/diagram-generator/ ..."
 
     [[ "${DRY_RUN}" == "true" ]] && {
-        info "[DRY-RUN] Would write: ${SKILLS_DIR}/diagram-generator.md"
+        info "[DRY-RUN] Would write: ${SKILLS_DIR}/diagram-generator/SKILL.md"
         return
     }
 
-    run mkdir -p "${SKILLS_DIR}"
+    run mkdir -p "${SKILLS_DIR}/diagram-generator"
+    # Remove legacy flat file if present
+    [[ -f "${SKILLS_DIR}/diagram-generator.md" ]] && rm -f "${SKILLS_DIR}/diagram-generator.md"
 
-    cat >"${SKILLS_DIR}/diagram-generator.md" <<'SKILL'
+    cat >"${SKILLS_DIR}/diagram-generator/SKILL.md" <<'SKILL'
 # diagram-generator
 
 Generate PlantUML diagrams from natural language requests, save the source file
@@ -1536,8 +1637,146 @@ node "macOS Workstation" {
 Use absolute paths when reporting output locations.
 SKILL
 
-    ok "Installed skill: ${SKILLS_DIR}/diagram-generator.md"
+    ok "Installed skill: ${SKILLS_DIR}/diagram-generator/SKILL.md"
     info "Invoke with: /diagram-generator"
+}
+
+install_generate_image_skill() {
+    sep
+    info "Installing generate-image skill to ${SKILLS_DIR}/generate-image/ ..."
+
+    [[ "${DRY_RUN}" == "true" ]] && {
+        info "[DRY-RUN] Would write: ${SKILLS_DIR}/generate-image/SKILL.md"
+        return
+    }
+
+    run mkdir -p "${SKILLS_DIR}/generate-image"
+
+    cat >"${SKILLS_DIR}/generate-image/SKILL.md" <<'SKILL'
+# generate-image
+
+Generate images using the local ComfyUI MCP skill (`mcp-comfyui-skill`).
+Supports five workflow families with automatic routing from natural language.
+
+## When to use this skill
+
+Invoke `/generate-image` when asked to:
+- Generate an image from a text prompt (txt2img)
+- Transform or restyle an existing image (img2img)
+- Fill in or remove part of an image using a mask (inpaint)
+- Upscale or add detail to an existing image (upscale)
+- Create a product photography or hardware mockup render (product_render)
+
+## Step-by-step behaviour
+
+1. **Identify the workflow** — use the routing rules below to determine which
+   workflow applies, or use the explicit `workflow` parameter if the user
+   specifies one.
+
+2. **Call the MCP tool** — invoke `mcp-comfyui-skill generate_image` with the
+   resolved parameters.
+
+3. **Report back** — show the returned image inline and report the output path.
+
+## Workflow routing rules (priority order)
+
+| Condition | Selected workflow |
+|---|---|
+| Explicit `workflow` param | that workflow |
+| Prompt contains: `upscale`, `hires`, `highres`, `refine` | `upscale` |
+| Prompt contains: `product`, `render`, `mockup`, `studio`, `catalog`, `front panel` | `product_render` |
+| `input_image` + `mask_image` both supplied | `inpaint` |
+| `input_image` supplied (no mask) | `img2img` |
+| Default | `txt2img` |
+
+## Workflows
+
+### txt2img
+Text-to-image. No input image required.
+
+Parameters: `prompt`, `negative_prompt`, `width`, `height`, `steps`, `cfg`, `seed`, `checkpoint`
+
+Example:
+```
+/generate-image a photoreal black bass pedal with six knobs, no branding
+```
+
+### img2img
+Restyle or transform an existing image.
+
+Required: `input_image` (absolute local path)
+Key param: `denoise` — transformation strength (default 0.6; lower = closer to original)
+
+Example:
+```
+/generate-image enhance colors and add studio lighting | input_image=/path/photo.png denoise=0.5
+```
+
+### inpaint
+Regenerate a masked region of an image.
+White pixels in the mask are regenerated; black pixels are preserved.
+
+Required: `input_image`, `mask_image` (absolute local paths)
+Key param: `denoise` (default 0.5)
+
+Example:
+```
+/generate-image remove the logo | input_image=/path/panel.png mask_image=/path/mask.png
+```
+
+### upscale
+Upscale an image and add detail via a second-pass KSampler (denoise=0.4).
+
+Required: `input_image`
+Optional: `width`/`height` to set target resolution (default: 2× source)
+
+Example:
+```
+/generate-image Upscale this image | input_image=/path/draft.png
+```
+
+### product_render
+Optimised for product photography and hardware mockups.
+Defaults: 1024×1024, 35 steps, CFG 6.0, dpmpp_2m/karras.
+Positive prefix: "product photography, studio lighting, centered composition, clean background, high detail"
+
+Example:
+```
+/generate-image studio mockup of a rack unit with brushed aluminum front panel and blue VU meters
+```
+
+## Parameters reference
+
+| Parameter | Type | Description |
+|---|---|---|
+| `prompt` | string | Image description (required) |
+| `negative_prompt` | string | What to avoid |
+| `workflow` | string | Explicit workflow override |
+| `input_image` | string | Absolute path to source image |
+| `mask_image` | string | Absolute path to inpaint mask |
+| `width` | int | Output width in pixels |
+| `height` | int | Output height in pixels |
+| `steps` | int | KSampler steps |
+| `cfg` | float | Classifier-free guidance scale |
+| `denoise` | float | Denoising strength (img2img/inpaint/upscale) |
+| `seed` | int | RNG seed (-1 for random) |
+| `checkpoint` | string | Checkpoint filename override |
+
+## Output
+
+The tool returns:
+- The generated image inline (base64, displayed directly by Claude)
+- The local file path: `~/.local/mcp-stack/state/comfyui/outputs/<filename>`
+
+## Prerequisites
+
+- ComfyUI running (or the wrapper will start it automatically)
+- At least one checkpoint in `~/.local/mcp-stack/state/comfyui/models/checkpoints/`
+- Default checkpoint: `v1-5-pruned-emaonly.safetensors`
+SKILL
+
+    ok "Installed skill: ${SKILLS_DIR}/generate-image/SKILL.md"
+    info "Invoke with: /generate-image"
 }
 
 smoke_test_plantuml() {
@@ -2547,6 +2786,8 @@ print_summary() {
         printf '\n'
         printf '  comfy_skill workflows: txt2img img2img inpaint upscale product_render\n'
         printf '  comfy_skill source:    %s/comfy_skill/\n' "${SCRIPT_DIR}"
+        printf '  skill:                 %s/generate-image/SKILL.md\n' "${SKILLS_DIR}"
+        printf '    Invoke with:         /generate-image\n'
     else
         printf '    ✗ mcp-comfyui       (skipped — Python 3.12+ required)\n'
         printf '    ✗ mcp-comfyui-skill (skipped — Python 3.12+ required)\n'
@@ -2592,7 +2833,7 @@ print_summary() {
         printf '    ✓ diagram outputs:    %s\n' "${DIAGRAMS_OUTPUT}"
         local smoke_png="${DIAGRAMS_OUTPUT}/smoke_test.png"
         [[ -f "${smoke_png}" ]] && printf '    ✓ smoke test:         %s\n' "${smoke_png}"
-        printf '    ✓ skill:              %s/diagram-generator.md\n' "${SKILLS_DIR}"
+        printf '    ✓ skill:              %s/diagram-generator/SKILL.md\n' "${SKILLS_DIR}"
         printf '      Invoke with:        /diagram-generator\n'
     else
         printf '    ✗ PlantUML not available.\n'
@@ -2637,6 +2878,7 @@ main() {
     install_comfyui
     install_comfyui_mcp_bridge
     install_comfy_skill
+    select_and_download_checkpoint
     install_graphviz
     install_plantuml
 
@@ -2648,6 +2890,7 @@ main() {
     configure_claude_code
     configure_windsurf
     install_diagram_skill
+    install_generate_image_skill
     smoke_test_plantuml
 
     # Collect repos: explicit --repo flags + workspace root discovery.
