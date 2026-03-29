@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/counters"
+	"github.com/l2trace99/mcp-stack/internal/counters"
 )
 
 // Event holds all fields for a single usage event.

@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/db"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/tracker"
+	"github.com/l2trace99/mcp-stack/internal/db"
+	"github.com/l2trace99/mcp-stack/internal/tracker"
 )
 
 func openTestDB(t *testing.T) *db.DB {

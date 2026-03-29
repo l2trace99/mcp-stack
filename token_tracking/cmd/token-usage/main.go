@@ -7,13 +7,13 @@ import (
 	"os"
 	"time"
 
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/config"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/counters"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/db"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/graphs"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/reports"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/resolver"
-	"github.com/l2trace99/mcp-stack/token_tracking/internal/tracker"
+	"github.com/l2trace99/mcp-stack/internal/config"
+	"github.com/l2trace99/mcp-stack/internal/counters"
+	"github.com/l2trace99/mcp-stack/internal/db"
+	"github.com/l2trace99/mcp-stack/internal/graphs"
+	"github.com/l2trace99/mcp-stack/internal/reports"
+	"github.com/l2trace99/mcp-stack/internal/resolver"
+	"github.com/l2trace99/mcp-stack/internal/tracker"
 )
 
 const usageText = `token-usage — local Claude token tracker

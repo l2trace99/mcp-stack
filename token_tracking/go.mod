@@ -1,4 +1,4 @@
-module github.com/l2trace99/mcp-stack/token_tracking
+module github.com/l2trace99/mcp-stack
 
 go 1.22
 
